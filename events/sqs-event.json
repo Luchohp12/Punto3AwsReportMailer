@@ -1,0 +1,8 @@
+{
+  "Records": [
+    {
+      "messageId": "demo-message-1",
+      "body": "{\"requestId\":\"rpt-001\",\"destinationEmail\":\"student@example.com\",\"reportType\":\"academic-summary\",\"requestedBy\":\"qa.local\"}"
+    }
+  ]
+}

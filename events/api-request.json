@@ -1,0 +1,9 @@
+{
+  "requestId": "rpt-001",
+  "destinationEmail": "student@example.com",
+  "reportType": "academic-summary",
+  "requestedBy": "qa.local",
+  "metadata": {
+    "period": "2026-06"
+  }
+}

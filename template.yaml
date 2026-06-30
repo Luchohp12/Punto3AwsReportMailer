@@ -1,0 +1,263 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Report request service using API Gateway, SQS, Lambda and Amazon SES.
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+  SesIdentityName:
+    Type: String
+    Description: Verified SES identity. Use a domain such as example.com or a verified email address.
+  SesFromEmail:
+    Type: String
+    Description: Sender email address approved under the SES identity.
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional operations email for DLQ alarms. The subscription must be confirmed.
+  WorkerMaximumConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 2
+    MaxValue: 1000
+  WorkerBatchSize:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 10
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Timeout: 30
+    MemorySize: 256
+    Tracing: Active
+    Architectures:
+      - arm64
+    Environment:
+      Variables:
+        NODE_OPTIONS: --enable-source-maps
+
+Resources:
+  ReportDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  ReportRequestQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ReportDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  OperationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: report-mailer-ops
+
+  OperationsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      Protocol: email
+      TopicArn: !Ref OperationsTopic
+      Endpoint: !Ref NotificationEmail
+
+  SesConfigurationSet:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: report-mailer-events
+
+  SesEventDestination:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Properties:
+      ConfigurationSetName: !Ref SesConfigurationSet
+      EventDestination:
+        Name: sns-bounces-complaints
+        Enabled: true
+        MatchingEventTypes:
+          - send
+          - delivery
+          - bounce
+          - complaint
+          - reject
+          - renderingFailure
+          - deliveryDelay
+        SnsDestination:
+          TopicARN: !Ref OperationsTopic
+
+  SesIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref SesIdentityName
+
+  ApiGatewaySqsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: send-report-request-to-sqs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt ReportRequestQueue.Arn
+
+  ReportApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref StageName
+      TracingEnabled: true
+      EndpointConfiguration: REGIONAL
+      DefinitionBody:
+        Fn::Sub:
+          - |
+            openapi: 3.0.1
+            info:
+              title: report-mailer-api
+              version: '1.0'
+            x-amazon-apigateway-request-validators:
+              Validate body:
+                validateRequestBody: true
+                validateRequestParameters: false
+            paths:
+              /report-requests:
+                post:
+                  x-amazon-apigateway-request-validator: Validate body
+                  requestBody:
+                    required: true
+                    content:
+                      application/json:
+                        schema:
+                          $ref: '#/components/schemas/ReportRequest'
+                  responses:
+                    '202':
+                      description: Request accepted and queued.
+                    '400':
+                      description: Invalid request.
+                  x-amazon-apigateway-integration:
+                    type: aws
+                    httpMethod: POST
+                    credentials: ${ApiGatewayRoleArn}
+                    uri: arn:${AWS::Partition}:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${QueueName}
+                    passthroughBehavior: never
+                    requestParameters:
+                      integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+                    requestTemplates:
+                      application/json: "Action=SendMessage&MessageBody=$util.urlEncode($input.body)"
+                    responses:
+                      default:
+                        statusCode: '202'
+                        responseTemplates:
+                          application/json: '{"accepted":true}'
+            components:
+              schemas:
+                ReportRequest:
+                  type: object
+                  required:
+                    - destinationEmail
+                  properties:
+                    requestId:
+                      type: string
+                      minLength: 3
+                      maxLength: 120
+                    destinationEmail:
+                      type: string
+                      format: email
+                    reportType:
+                      type: string
+                      minLength: 3
+                      maxLength: 80
+                    requestedBy:
+                      type: string
+                    metadata:
+                      type: object
+                  additionalProperties: true
+          - ApiGatewayRoleArn: !GetAtt ApiGatewaySqsRole.Arn
+            QueueName: !GetAtt ReportRequestQueue.QueueName
+
+  ReportWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handler.handler
+      Environment:
+        Variables:
+          SES_FROM_EMAIL: !Ref SesFromEmail
+          SES_CONFIGURATION_SET: !Ref SesConfigurationSet
+          SIMULATED_WORK_MS: '2000'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+                - sqs:ChangeMessageVisibility
+              Resource: !GetAtt ReportRequestQueue.Arn
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource:
+                - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesIdentityName}
+                - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${SesConfigurationSet}
+      Events:
+        ReportQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ReportRequestQueue.Arn
+            BatchSize: !Ref WorkerBatchSize
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            ScalingConfig:
+              MaximumConcurrency: !Ref WorkerMaximumConcurrency
+
+  DlqVisibleMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Report DLQ has visible messages. Manual review is required.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ReportDeadLetterQueue.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OperationsTopic
+
+Outputs:
+  ApiUrl:
+    Description: POST endpoint for report requests.
+    Value: !Sub https://${ReportApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}/report-requests
+  QueueUrl:
+    Description: SQS queue receiving report requests.
+    Value: !Ref ReportRequestQueue
+  DeadLetterQueueUrl:
+    Description: DLQ used after repeated processing failures.
+    Value: !Ref ReportDeadLetterQueue
+  WorkerFunctionName:
+    Description: Lambda worker processing SQS messages.
+    Value: !Ref ReportWorkerFunction

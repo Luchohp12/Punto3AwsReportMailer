@@ -1,0 +1,13 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "aws-report-mailer-dev"
+resolve_s3 = true
+s3_prefix = "aws-report-mailer-dev"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "StageName=\"prod\" SesIdentityName=\"hormiscrai15+aws@gmail.com\" SesFromEmail=\"hormiscrai15+aws@gmail.com\" NotificationEmail=\"hormiscrai15@gmail.com\" WorkerMaximumConcurrency=\"5\" WorkerBatchSize=\"5\""
+image_repositories = []
+
+[default.global.parameters]
+region = "us-east-1"
